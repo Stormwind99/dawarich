@@ -4,6 +4,7 @@ class Api::V1::PointsController < ApiController
   include SafeTimestampParser
 
   BULK_DESTROY_MAX = 5_000
+  DEFAULT_MAX_SAMPLED_POINTS = 20_000
 
   before_action :authenticate_active_api_user!, only: %i[create update destroy bulk_destroy reapply_anomaly_filter]
   before_action :require_write_api!, only: %i[update destroy bulk_destroy reapply_anomaly_filter]
@@ -25,6 +26,7 @@ class Api::V1::PointsController < ApiController
     points = points
              .without_raw_data
              .where(timestamp: start_at..end_at)
+    points_before_sampling = points
 
     points = points.where(import_id: params[:import_id]) if params[:import_id].present?
 
@@ -52,6 +54,20 @@ class Api::V1::PointsController < ApiController
 
     per_page = params[:per_page].to_i
     per_page = 100 unless per_page.positive?
+
+    if sampling_requested?
+      sampling_result = Points::Downsampler.new(
+        relation: points,
+        order:,
+        max_points: sampled_points_limit
+      ).call
+
+      points = sampling_result.relation
+      response.set_header('X-Points-Sampled', sampling_result.sampled.to_s)
+      response.set_header('X-Total-Points-Before-Sampling', sampling_result.total_count.to_s)
+      response.set_header('X-Sampled-Points-Limit', sampled_points_limit.to_s)
+    end
+
     points = points
              .order(timestamp: order)
              .page(params[:page])
@@ -75,6 +91,7 @@ class Api::V1::PointsController < ApiController
                                        .where(timestamp: start_at..end_at)
       total_in_range = total_in_range.where(import_id: params[:import_id]) if params[:import_id].present?
       total_in_range = total_in_range.count
+      scoped_count = points_before_sampling.except(:select, :order, :includes, :preload, :eager_load).count
       response.set_header('X-Total-Points-In-Range', total_in_range.to_s)
       response.set_header('X-Scoped-Points', total_count.to_s)
     end
@@ -207,5 +224,16 @@ class Api::V1::PointsController < ApiController
     Float(value)
   rescue ArgumentError, TypeError
     nil
+  end
+
+  def sampling_requested?
+    params[:sample] == 'true'
+  end
+
+  def sampled_points_limit
+    requested = params[:max_points].to_i
+    return DEFAULT_MAX_SAMPLED_POINTS if requested <= 0
+
+    requested.clamp(1, DEFAULT_MAX_SAMPLED_POINTS)
   end
 end
